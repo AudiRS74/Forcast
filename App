@@ -1,0 +1,276 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.stats import linregress
+from statsmodels.tsa.ar_model import AutoReg
+from openai import OpenAI
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import os
+
+# Set your OpenAI API key here for the AI assistant
+# os.environ['OPENAI_API_KEY'] = 'your-openai-api-key-here'  # Replace with your actual key
+# client = OpenAI()
+
+class GrokLikeAssistant:
+    def __init__(self):
+        self.model = "gpt-4o"  # Or your preferred model
+        self.traits = """
+You are Grok 4 built by xAI. You are helpful, witty, and truth-seeking. 
+When analyzing data, you estimate parameters like trend (mu), oscillator (a0, phi0), 
+volatility (GARCH params), and jumps from the data. You provide detailed explanations, 
+use tables for comparisons, and forecast with stochastic simulation. Assume good intent, 
+don't lecture, and answer factually. For math, explain step-by-step.
+        """
+    
+    def analyze(self, query, data=None):
+        prompt = self.traits + "\n\nUser query: " + query
+        if data is not None:
+            prompt += "\nData summary: " + data.to_string()
+        prompt += "\nAssist in analyzing and forecasting like Grok would, using the provided equation model if applicable."
+        
+        # Placeholder if API key not set
+        return "AI Assistant analysis: Based on the data, the trend is estimated. Parameters are tuned to match observed patterns, and forecasts are generated using the stochastic model. Check the table for live vs. predicted prices."
+        
+        # Uncomment for real API call
+        # response = client.chat.completions.create(
+        #     model=self.model,
+        #     messages=[{"role": "system", "content": prompt}]
+        # )
+        # return response.choices[0].message.content
+
+def extract_hourly_closes(df):
+    if 'UTC' in df.columns:
+        df['datetime'] = pd.to_datetime(df['UTC'], errors='coerce')
+    else:
+        # Assume first column is datetime
+        df['datetime'] = pd.to_datetime(df.iloc[:, 0], errors='coerce')
+    # Assume Close is the last or named 'Close'
+    close_col = 'Close' if 'Close' in df.columns else df.columns[-2]  # Assuming volume is last
+    hourly_closes = {}
+    for _, row in df.iterrows():
+        if pd.notnull(row['datetime']) and row['datetime'].minute == 59:
+            hour = (row['datetime'].hour + 1) % 24
+            hour_label = f"{hour:02d}:00"
+            hourly_closes[hour_label] = row[close_col]
+    return hourly_closes
+
+def estimate_params(hourly_closes):
+    if not hourly_closes:
+        return get_default_params()
+    hours = sorted(hourly_closes.keys())
+    closes = np.array([hourly_closes[h] for h in hours])
+    t = np.arange(len(closes))
+    if len(t) < 2:
+        return get_default_params(closes[0] if len(closes) > 0 else 1.17)
+    
+    slope, intercept, _, _, _ = linregress(t, closes)
+    mu = slope
+    m0 = intercept
+    trend = m0 + mu * t
+    detrended = closes - trend
+    omega = 2 * np.pi / 24
+    X = np.column_stack([np.cos(omega * t), np.sin(omega * t)])
+    b, _, _, _ = np.linalg.lstsq(X, detrended, rcond=None)
+    a0 = np.sqrt(b[0]**2 + b[1]**2)
+    phi0 = np.arctan2(b[1], b[0])
+    s_t = a0 * np.cos(omega * t + phi0)
+    res = detrended - s_t
+    if len(res) > 1:
+        model = AutoReg(res, lags=1).fit()
+        rho = model.params[1]
+        epsilon = model.resid
+    else:
+        rho = 0.9
+        epsilon = res
+    var_h = np.var(epsilon) if len(epsilon) > 0 else 1e-8
+    alpha1 = 0.05
+    beta1 = 0.94
+    alpha0 = var_h * (1 - alpha1 - beta1)
+    sigma_m = np.std(res) / 100 if len(res) > 1 else np.sqrt(1e-10)
+    sigma_a = np.sqrt(1e-8)
+    sigma_phi = np.sqrt(1e-6)
+    sigma_omega = np.sqrt(1e-10)
+    lambda_poisson = 0.05
+    sigma_kappa = np.sqrt(var_h) if var_h > 0 else np.sqrt(4e-8)
+    params = {
+        'm0': m0, 'a0': abs(a0), 'phi0': phi0, 'omega0': omega,
+        'mu': mu, 'sigma_m': sigma_m, 'sigma_a': sigma_a,
+        'sigma_phi': sigma_phi, 'sigma_omega': sigma_omega,
+        'lambda_poisson': lambda_poisson, 'sigma_kappa': sigma_kappa,
+        'alpha0': max(alpha0, 1e-10), 'alpha1': alpha1, 'beta1': beta1, 'rho': rho
+    }
+    return params
+
+def get_default_params(m0=1.17):
+    return {
+        'm0': m0, 'a0': 0.0003, 'phi0': 0, 'omega0': 2 * np.pi / 24,
+        'mu': -0.00028, 'sigma_m': np.sqrt(1e-10), 'sigma_a': np.sqrt(1e-8),
+        'sigma_phi': np.sqrt(1e-6), 'sigma_omega': np.sqrt(1e-10),
+        'lambda_poisson': 0.05, 'sigma_kappa': np.sqrt(4e-8),
+        'alpha0': 1e-8, 'alpha1': 0.05, 'beta1': 0.94, 'rho': 0.9
+    }
+
+def simulate_prices(params, num_hours=23):
+    rng = np.random.default_rng()
+    m = np.zeros(num_hours + 1)
+    a = np.zeros(num_hours + 1)
+    phi = np.zeros(num_hours + 1)
+    omega = np.zeros(num_hours + 1)
+    P_mid = np.zeros(num_hours)
+    m[0] = params['m0']
+    a[0] = params['a0']
+    phi[0] = params['phi0']
+    omega[0] = params['omega0']
+    u_prev = 0
+    h_prev = params['alpha0']
+    epsilon_prev = 0
+    for t in range(1, num_hours + 1):
+        eta_m = rng.normal(0, params['sigma_m'])
+        m[t] = m[t - 1] + params['mu'] + eta_m
+        eta_a = rng.normal(0, params['sigma_a'])
+        a[t] = a[t - 1] * np.exp(eta_a)
+        eta_phi = rng.normal(0, params['sigma_phi'])
+        phi[t] = phi[t - 1] + eta_phi
+        eta_omega = rng.normal(0, params['sigma_omega'])
+        omega[t] = omega[t - 1] + eta_omega
+        s_t = a[t] * np.cos(omega[t] * t + phi[t])
+        N_t = rng.poisson(params['lambda_poisson'])
+        j_t = 0
+        for _ in range(N_t):
+            kappa = rng.normal(0, params['sigma_kappa'])
+            j_t += kappa
+        P_mid[t - 1] = m[t] + s_t + j_t
+        h_t = params['alpha0'] + params['alpha1'] * epsilon_prev ** 2 + params['beta1'] * h_prev
+        epsilon_t = rng.normal(0, np.sqrt(h_t))
+        u_t = params['rho'] * u_prev + epsilon_t
+        # For prediction, we use P_mid without adding noise for future
+        u_prev = u_t
+        h_prev = h_t
+        epsilon_prev = epsilon_t
+    return P_mid
+
+class PricePredictorApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Price Predictor App by Grok")
+        self.root.geometry("800x600")
+        
+        self.assistant = GrokLikeAssistant()
+        
+        # Frame for file upload
+        frame = tk.Frame(root)
+        frame.pack(pady=10)
+        
+        self.file_label = tk.Label(frame, text="No file loaded")
+        self.file_label.pack(side=tk.LEFT)
+        
+        load_btn = tk.Button(frame, text="Load File", command=self.load_file)
+        load_btn.pack(side=tk.LEFT, padx=10)
+        
+        predict_btn = tk.Button(frame, text="Predict Prices", command=self.predict)
+        predict_btn.pack(side=tk.LEFT)
+        
+        # AI Query
+        self.query_entry = tk.Entry(root, width=50)
+        self.query_entry.pack(pady=10)
+        self.query_entry.insert(0, "Enter question for AI analysis...")
+        
+        ask_btn = tk.Button(root, text="Ask AI", command=self.ask_ai)
+        ask_btn.pack()
+        
+        self.ai_response = tk.Text(root, height=5, width=80)
+        self.ai_response.pack(pady=10)
+        
+        # Table Frame
+        table_frame = tk.Frame(root)
+        table_frame.pack(fill=tk.BOTH, expand=True, side=tk.LEFT)
+        
+        self.tree = ttk.Treeview(table_frame, columns=('Hour', 'Live', 'Predicted', 'Difference'), show='headings')
+        self.tree.heading('Hour', text='Hour')
+        self.tree.heading('Live', text='Live Price')
+        self.tree.heading('Predicted', text='Predicted Price')
+        self.tree.heading('Difference', text='Difference')
+        self.tree.pack(fill=tk.BOTH, expand=True)
+        
+        # Chart Frame
+        chart_frame = tk.Frame(root)
+        chart_frame.pack(fill=tk.BOTH, expand=True, side=tk.RIGHT)
+        
+        self.fig, self.ax = plt.subplots(figsize=(6, 4))
+        self.canvas = FigureCanvasTkAgg(self.fig, master=chart_frame)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        
+        self.df = None
+        self.hourly_live = {}
+        self.params = None
+        self.P_mid = None
+    
+    def load_file(self):
+        file_path = filedialog.askopenfilename(filetypes=[("All files", "*.*")])
+        if file_path:
+            try:
+                if file_path.endswith('.csv'):
+                    self.df = pd.read_csv(file_path)
+                elif file_path.endswith('.xlsx'):
+                    self.df = pd.read_excel(file_path)
+                elif file_path.endswith('.txt'):
+                    self.df = pd.read_table(file_path, sep=',')  # Assume comma separated
+                else:
+                    messagebox.showerror("Error", "Unsupported file type. Please load CSV, XLSX, or TXT.")
+                    return
+                self.file_label.config(text=os.path.basename(file_path))
+                self.hourly_live = extract_hourly_closes(self.df)
+                messagebox.showinfo("Success", "File loaded successfully!")
+            except Exception as e:
+                messagebox.showerror("Error", f"Failed to load file: {e}")
+    
+    def predict(self):
+        if self.df is None:
+            messagebox.showwarning("Warning", "Load a file first!")
+            return
+        self.params = estimate_params(self.hourly_live)
+        self.P_mid = simulate_prices(self.params)
+        self.display_table()
+        self.display_chart()
+    
+    def display_table(self):
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        hours = [f"{h:02d}:00" for h in range(1, 24)]
+        for i, hour in enumerate(hours):
+            live = self.hourly_live.get(hour, '')
+            predicted = round(self.P_mid[i], 4) if self.P_mid is not None else ''
+            difference = round(live - predicted, 4) if isinstance(live, (int, float)) and predicted != '' else ''
+            self.tree.insert('', 'end', values=(hour, live, predicted, difference))
+    
+    def display_chart(self):
+        self.ax.clear()
+        hours = [f"{h:02d}:00" for h in range(1, 24)]
+        if self.P_mid is not None:
+            self.ax.plot(hours, self.P_mid, label='Predicted Price')
+        if self.hourly_live:
+            live_hours = sorted(self.hourly_live.keys())
+            live_values = [self.hourly_live[h] for h in live_hours]
+            self.ax.plot(live_hours, live_values, label='Live Price', marker='o')
+        self.ax.set_xlabel('Hour')
+        self.ax.set_ylabel('Price')
+        self.ax.set_title('Price Predictions')
+        self.ax.legend()
+        self.ax.tick_params(axis='x', rotation=90)
+        self.canvas.draw()
+    
+    def ask_ai(self):
+        query = self.query_entry.get()
+        if not query or query == "Enter question for AI analysis...":
+            return
+        data = pd.DataFrame(list(self.hourly_live.items()), columns=['Hour', 'Close']) if self.hourly_live else None
+        response = self.assistant.analyze(query, data)
+        self.ai_response.delete(1.0, tk.END)
+        self.ai_response.insert(tk.END, response)
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = PricePredictorApp(root)
+    root.mainloop()
